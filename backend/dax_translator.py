@@ -311,25 +311,44 @@ class DAXTranslator:
         return sql
 
     def _extract_window_spec(self, dax_expr: str) -> Optional[dict]:
-        """Extract window specification from time intelligence DAX."""
-        if re.search(r'\bTOTALYTD\b', dax_expr, re.IGNORECASE):
-            # Find the date column
-            m = re.search(r'\bTOTALYTD\s*\(.+?,\s*(.+?)\)', dax_expr, re.IGNORECASE)
-            date_col = "date"
-            if m:
-                ref = m.group(1).strip().strip("'")
-                col_m = RE_TABLE_COL.search(ref)
-                if col_m:
-                    date_col = col_m.group(2).lower().replace(" ", "_")
-            return {"range": "cumulative", "order_by": date_col, "group_by": "year"}
+        """Extract a Metric View window spec from time-intelligence DAX.
 
-        if re.search(r'\bTOTALMTD\b', dax_expr, re.IGNORECASE):
-            return {"range": "cumulative", "order_by": "date", "group_by": "month"}
-
-        if re.search(r'\bTOTALQTD\b', dax_expr, re.IGNORECASE):
-            return {"range": "cumulative", "order_by": "date", "group_by": "quarter"}
+        Returns a dict using the current spec keys (order / range / semiadditive
+        / offset / inclusive); the YAML generator renders it as a window list.
+        """
+        # *TD cumulative aggregations map to a cumulative window over the date.
+        for func in ("TOTALYTD", "TOTALMTD", "TOTALQTD"):
+            if re.search(rf'\b{func}\b', dax_expr, re.IGNORECASE):
+                date_col = self._find_date_column(dax_expr, func)
+                self._warnings.append(
+                    f"{func} mapped to a cumulative window; verify period reset semantics"
+                )
+                # `semiadditive` is a required window property in the v1.1 spec.
+                return {"order": date_col, "range": "cumulative", "semiadditive": "last"}
 
         return None
+
+    @classmethod
+    def _find_date_column(cls, dax_expr: str, func: str) -> str:
+        """Best-effort extraction of the date column referenced by *func*.
+
+        The date column is the final argument of TOTAL*TD(measure, dates), so we
+        parse the balanced argument list and take the last Table[Column] ref.
+        """
+        m = re.search(rf'\b{func}\s*\(', dax_expr, re.IGNORECASE)
+        search_space = dax_expr
+        if m:
+            open_idx = m.end() - 1
+            close_idx = cls._find_balanced_paren(dax_expr, open_idx)
+            if close_idx != -1:
+                inner = dax_expr[open_idx + 1:close_idx]
+                args = cls._split_top_level_args(inner)
+                # Prefer the last argument (the date reference).
+                search_space = args[-1] if args else inner
+        col_m = list(RE_TABLE_COL.finditer(search_space))
+        if col_m:
+            return col_m[-1].group(2).lower().replace(" ", "_")
+        return "date"
 
     @staticmethod
     def _find_balanced_paren(text: str, start: int) -> int:
@@ -412,18 +431,18 @@ class DAXTranslator:
                 )
                 if filter_all:
                     condition = filter_all.group(1).strip()
-                    condition = self._translate_table_col_refs(condition, table_name)
-                    self._transformations.append("CALCULATE_FILTER_ALL_to_CASE_WHEN")
-                    result_parts.append(f"CASE WHEN {condition} THEN {measure_expr} END")
+                    condition = self._to_filter_condition(condition, table_name)
+                    self._transformations.append("CALCULATE_FILTER_ALL_to_FILTER_WHERE")
+                    result_parts.append(f"{measure_expr} FILTER (WHERE {condition})")
                     pos = close_idx + 1
                     continue
 
                 # Simple column filter: Table[Col] = value
                 col_filter = RE_TABLE_COL.search(filter_expr)
                 if col_filter and '=' in filter_expr:
-                    condition = self._translate_table_col_refs(filter_expr, table_name)
-                    self._transformations.append("CALCULATE_simple_filter_to_CASE_WHEN")
-                    result_parts.append(f"CASE WHEN {condition} THEN {measure_expr} END")
+                    condition = self._to_filter_condition(filter_expr, table_name)
+                    self._transformations.append("CALCULATE_simple_filter_to_FILTER_WHERE")
+                    result_parts.append(f"{measure_expr} FILTER (WHERE {condition})")
                     pos = close_idx + 1
                     continue
 
@@ -839,6 +858,17 @@ class DAXTranslator:
         if result != sql:
             self._transformations.append("table_column_refs")
         return result
+
+    def _to_filter_condition(self, condition: str, table_name: str) -> str:
+        """Prepare a DAX filter predicate for a SQL FILTER (WHERE ...) clause.
+
+        Translates Table[Column] references to source/join columns and converts
+        DAX double-quoted string literals to SQL single-quoted literals.
+        """
+        condition = self._translate_table_col_refs(condition.strip(), table_name)
+        # DAX uses double quotes for string literals; SQL uses single quotes.
+        condition = re.sub(r'"([^"]*)"', r"'\1'", condition)
+        return condition
 
     def _pass_measure_refs(self, sql: str) -> str:
         """Translate [Measure Name] references to MEASURE(`slug`)."""
